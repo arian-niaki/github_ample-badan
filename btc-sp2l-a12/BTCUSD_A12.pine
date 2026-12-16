@@ -1,0 +1,393 @@
+//@version=6
+// =============================================================================
+//  BTCUSD M5 - SP2L + S/R, arm "A12 Mon-Fri only"
+//  Strategy code for the winning BTCUSD configuration (config index 110,
+//  refit for week 2026-01-05). All inputs are exposed; the defaults are the
+//  frozen winning config, so the script runs as-is on BTCUSD 5m.
+//
+//  Differences from the Python engine (stated in the README):
+//   1. Weekly refit: Pine cannot re-optimise itself. The defaults are the last
+//      weekly refit (config 110). Re-fit in Python every Monday and paste the
+//      new inputs, or use the MT5 EA (BTCUSD_A12.mq5) which reads the weekly
+//      config file.
+//   2. S/R clustering: the Python book merges nearby pivots (+2 bonus, max 8),
+//      counts distinct touches with a 1.5-tolerance exit rule and scores the
+//      12-bar median reaction. Pine keeps a simplified causal book: separate
+//      pivots (no clustering bonus, a pivot inside the tolerance of a live level
+//      is ignored), distinct touches with the same exit rule, and a strength
+//      without the reaction term. Levels are built at chart close from the S/R
+//      timeframe pivots of previous SR bars (lookahead_off).
+//   3. Intraday fills: TradingView fills the limit/stop/target inside the bar at
+//      the order price. Pine checks the stop before the target in one bar, the
+//      same pessimistic rule as the Python engine.
+//   4. Costs: TradingView has no spread input. slippage=70 ticks (0.70 USD per
+//      fill) gives 1.40 USD round turn = the Python cost (1.00 spread + 2*0.20
+//      slippage). BTC commission is 0 in the cost model, commission_value=0.
+//   5. Daily stop uses strategy.equity (realised + floating). The Python ledger
+//      counts closed equity only.
+//   6. Second entry is implemented but the winning config has it off; it is not
+//      part of the validated result.
+// =============================================================================
+strategy("SP2L + S/R BTCUSD M5 (A12 Mon-Fri)", "BTCUSD_A12", overlay=true,
+     initial_capital=1000, default_qty_type=strategy.fixed, default_qty_value=0.01,
+     currency=currency.USD, commission_type=strategy.commission.percent,
+     commission_value=0.0, pyramiding=2, margin_long=10, margin_short=10,
+     slippage=70, calc_on_every_tick=false, process_orders_on_close=false,
+     max_lines_count=50, max_labels_count=50)
+
+// ---------------------------------------------------------------- inputs: setup
+const string G1 = "SP2L setup"
+pgapAtr      = input.float(0.35, "pgap (ATR multiple)  [= 3266.4 points]", minval=0.0, group=G1)
+pgapPoints   = input.float(3266.4, "pgap points (used when useFixedPoints=true)", minval=0.0, group=G1)
+useFixedPoints = input.bool(false, "Use fixed point distances instead of ATR multiples (not the tested mode)", group=G1)
+spikeMult    = input.float(1.0, "spike_mult", minval=0.0, group=G1)
+useCandleColor = input.bool(true, "Candle colour filter (3 bars same colour)", group=G1)
+
+const string G2 = "Stop loss and target"
+slMode       = input.string("atr", "SL mode", options=["swing", "atr"], group=G2)
+useLowerLowSl = input.bool(true, "Swing stop: use swing low/high (else bar-3 low/high)", group=G2)
+swingDepth   = input.int(5, "Swing depth", minval=3, group=G2)
+atrPeriod    = input.int(14, "ATR period", minval=1, group=G2)
+atrMult      = input.float(1.0, "ATR stop multiple (sl_mode=atr)", minval=0.0, group=G2)
+maxSlAtr     = input.float(2.0, "Max SL distance (ATR multiple)  [= 18665.2 points]", minval=0.0, group=G2)
+tpR          = input.float(1.2, "Take profit (R multiple)", minval=0.0, group=G2)
+partial1r    = input.bool(true, "Partial close at 1R (50%)", group=G2)
+be1r         = input.bool(false, "Break-even stop after the 1R partial", group=G2)
+
+const string G3 = "Entry orders"
+entryImmediately = input.bool(false, "Entry only on the next bar (else pending up to 24 bars)", group=G3)
+pendingBars  = input.int(24, "Pending order lifetime in bars", minval=1, group=G3)
+limitOffsetAtr = input.float(0.02, "Limit offset (ATR multiple)  [= 186.7 points]", minval=0.0, group=G3)
+useSecondEntry = input.bool(false, "Second entry (not used by the winning config)", group=G3)
+secondFrac   = input.float(0.66, "Second entry level (fraction of 1R)", minval=0.0, group=G3)
+secondMult   = input.float(2.0, "Second entry size multiple", minval=1.0, group=G3)
+secondConfirm = input.bool(true, "Second entry needs a close back on the entry side", group=G3)
+
+const string G4 = "Filters"
+useTrend     = input.bool(true, "Counter-trend bar filter", group=G4)
+maxOpposite  = input.int(0, "Max consecutive counter-trend bars allowed", minval=0, group=G4)
+useEma       = input.bool(false, "EMA filter", group=G4)
+emaLen       = input.int(20, "EMA length", minval=1, group=G4)
+useAdx       = input.bool(false, "ADX filter", group=G4)
+adxLen       = input.int(14, "ADX length", minval=1, group=G4)
+minAdx       = input.float(30.0, "Minimum ADX", minval=0.0, group=G4)
+useAdxRising = input.bool(false, "ADX must be rising", group=G4)
+sessUTC      = input.session("0700-2100", "Session (UTC)", group=G4)
+monFriOnly   = input.bool(true, "Mon-Fri only (arm A12: no signals on Saturday or Sunday)", group=G4)
+
+const string G5 = "Support / resistance"
+srOn         = input.bool(true, "S/R path filter on", group=G5)
+srMode       = input.string("block", "S/R mode", options=["block", "cap"], group=G5)
+srTf         = input.string("M5", "S/R timeframe", options=["M5", "M15", "H1"], group=G5)
+srBefore     = input.int(5, "Pivot bars before", minval=1, group=G5)
+srAfter      = input.int(3, "Pivot bars after", minval=1, group=G5)
+srMinStrength = input.float(50.0, "Minimum level strength (0-100)", minval=0.0, maxval=100.0, group=G5)
+srBufferAtr  = input.float(0.25, "Entry-to-level buffer (ATR multiple)  [= 2333.1 points]", minval=0.0, group=G5)
+srClusterMult = input.float(0.5, "Cluster tolerance (ATR multiple)", minval=0.0, group=G5)
+
+const string G6 = "Risk and prop rules"
+riskPct      = input.float(0.5, "Risk per trade (% of equity)", minval=0.01, group=G6)
+dailyStopPct = input.float(4.0, "Daily loss stop (% from the 00:00 UTC day-start equity)", minval=0.0, group=G6)
+totalLossPct = input.float(10.0, "Static total loss limit (% of 1000 USD)", minval=0.0, group=G6)
+
+// ------------------------------------------------------------------ indicators
+atr = ta.atr(atrPeriod)
+ema = ta.ema(close, emaLen)
+[diPlus, diMinus, adxVal] = ta.dmi(adxLen, adxLen)
+
+var int consecBuy = 0
+var int consecSell = 0
+consecBuy := high <= high[1] ? consecBuy + 1 : 0
+consecSell := low >= low[1] ? consecSell + 1 : 0
+
+// ---------------------------------------------------------- S/R book (simplified)
+var array<float> srPrice = array.new_float()
+var array<int>   srKind = array.new_int()       // +1 resistance, -1 support
+var array<int>   srBorn = array.new_int()       // chart bar when confirmed
+var array<float> srTol = array.new_float()
+var array<float> srTouches = array.new_float()
+var array<bool>  srOut = array.new_bool()       // price left the zone since the last touch
+
+int maxAgeDays = srTf == "M5" ? 5 : (srTf == "M15" ? 10 : 20)
+float brokenBuffer = 0.5
+
+// confirmed pivots of the S/R timeframe; lookahead_off -> only closed SR bars
+[srPH, srPL] = request.security(syminfo.tickerid, srTf, [ta.pivothigh(high, srBefore, srAfter), ta.pivotlow(low, srBefore, srAfter)], lookahead=barmerge.lookahead_off)
+
+float fStrength(int i) =>
+    float sc = 10.0
+    float n = array.get(srTouches, i)
+    sc := sc + math.min(35.0, math.max(0.0, n - 1.0) * 12.0)
+    float ageDays = (bar_index - array.get(srBorn, i)) * 5.0 / 1440.0
+    sc := sc + math.max(0.0, 25.0 * (1.0 - ageDays / maxAgeDays))
+    sc
+
+// nearest level of `kind` strictly between lo and hi with enough strength
+float fSrNearest(int kind, float lo, float hi) =>
+    float res = na
+    int n = array.size(srPrice)
+    if n > 0
+        for i = 0 to n - 1
+            if array.get(srKind, i) == kind
+                float p = array.get(srPrice, i)
+                if p > lo and p < hi and fStrength(i) >= srMinStrength
+                    if kind > 0
+                        res := na(res) ? p : math.min(res, p)
+                    else
+                        res := na(res) ? p : math.max(res, p)
+    res
+
+// update the book on every chart bar (causal: current bar data only)
+if srOn
+    float aTol = srClusterMult * atr
+    int i = 0
+    while i < array.size(srPrice)
+        float p = array.get(srPrice, i)
+        float tol = array.get(srTol, i)
+        int kind = array.get(srKind, i)
+        // death: close beyond the broken buffer or too old
+        bool dead = (bar_index - array.get(srBorn, i)) * 5.0 / 1440.0 > maxAgeDays
+        if kind > 0 and close > p + brokenBuffer * atr
+            dead := true
+        if kind < 0 and close < p - brokenBuffer * atr
+            dead := true
+        if dead
+            array.remove(srPrice, i)
+            array.remove(srKind, i)
+            array.remove(srBorn, i)
+            array.remove(srTol, i)
+            array.remove(srTouches, i)
+            array.remove(srOut, i)
+        else
+            bool touched = low <= p + tol and high >= p - tol
+            bool outside = math.abs(close - p) > 1.5 * tol
+            if touched and array.get(srOut, i)
+                array.set(srTouches, i, array.get(srTouches, i) + 1.0)
+                array.set(srOut, i, false)
+            if outside
+                array.set(srOut, i, true)
+            i := i + 1
+    // new pivots confirmed on this bar
+    if not na(srPH)
+        float p = srPH
+        bool dup = false
+        int n2 = array.size(srPrice)
+        if n2 > 0
+            for j = 0 to n2 - 1
+                if array.get(srKind, j) > 0 and math.abs(array.get(srPrice, j) - p) <= aTol
+                    dup := true
+        if not dup
+            array.push(srPrice, p)
+            array.push(srKind, 1)
+            array.push(srBorn, bar_index)
+            array.push(srTol, aTol)
+            array.push(srTouches, 0.0)
+            array.push(srOut, true)
+    if not na(srPL)
+        float p = srPL
+        bool dup = false
+        int n3 = array.size(srPrice)
+        if n3 > 0
+            for j = 0 to n3 - 1
+                if array.get(srKind, j) < 0 and math.abs(array.get(srPrice, j) - p) <= aTol
+                    dup := true
+        if not dup
+            array.push(srPrice, p)
+            array.push(srKind, -1)
+            array.push(srBorn, bar_index)
+            array.push(srTol, aTol)
+            array.push(srTouches, 0.0)
+            array.push(srOut, true)
+
+// ------------------------------------------------------------------ daily stop
+int dayKey = math.floor(time / 86400000)
+var int dayKeyPrev = na
+var float dayStartEquity = na
+var bool dayHalted = false
+if na(dayKeyPrev) or dayKey != dayKeyPrev
+    dayKeyPrev := dayKey
+    dayStartEquity := strategy.equity
+    dayHalted := false
+if dailyStopPct > 0 and not na(dayStartEquity) and dayStartEquity > 0 and strategy.equity <= dayStartEquity * (1.0 - dailyStopPct / 100.0)
+    dayHalted := true
+bool floorBreached = strategy.equity < initial_capital * (1.0 - totalLossPct / 100.0)
+
+// ------------------------------------------------------------------- S/R query
+pgap = useFixedPoints ? pgapPoints : pgapAtr * atr
+limitOffset = useFixedPoints ? 0.02 * atr : limitOffsetAtr * atr
+maxSlDist = useFixedPoints ? 2.0 * atr : maxSlAtr * atr
+srBuffer = useFixedPoints ? 0.25 * atr : srBufferAtr * atr
+
+// -------------------------------------------------------------------- signals
+c1 = close[1]
+c2 = close[2]
+c3 = close[3]
+o1 = open[1]
+o2 = open[2]
+o3 = open[3]
+l1 = low[1]
+l2 = low[2]
+l3 = low[3]
+h1 = high[1]
+h2 = high[2]
+h3 = high[3]
+
+condBB = c1 > c2 and o1 > o2 and c2 > c3 and o2 > o3 and l1 > h3 + pgap and
+     (c2 - o2) > spikeMult * (c1 - o1) and (c2 - o2) > spikeMult * (c3 - o3) and
+     l2 > l3 and l1 > l2
+condSS = c1 < c2 and o1 < o2 and c2 < c3 and o2 < o3 and h1 < l3 - pgap and
+     (o2 - c2) > spikeMult * (o1 - c1) and (o2 - c2) > spikeMult * (o3 - c3) and
+     h2 < h3 and h1 < h2
+if useCandleColor
+    condBB := condBB and c3 > o3 and c2 > o2 and c1 > o1
+    condSS := condSS and c3 < o3 and c2 < o2 and c1 < o1
+
+trendOkB = not useTrend or consecBuy <= maxOpposite
+trendOkS = not useTrend or consecSell <= maxOpposite
+emaOkB = not useEma or l1 > ema[1]
+emaOkS = not useEma or h1 < ema[1]
+adxOkNow = (not useAdx) or (adxVal >= minAdx and (not useAdxRising or adxVal[1] > adxVal[2]))
+adxOk = adxOkNow[1]
+sessOk = not na(time(timeframe.period, sessUTC, "UTC"))
+dayOk = not monFriOnly or (dayofweek != dayofweek.saturday and dayofweek != dayofweek.sunday)
+
+buySignal = condBB and trendOkB and emaOkB and adxOk and sessOk and dayOk
+sellSignal = condSS and trendOkS and emaOkS and adxOk and sessOk and dayOk
+
+// nearest swing low / high at or before bar-3, scanning 3..swingDepth bars
+float fSwingLow() =>
+    float res = low[3]
+    bool found = false
+    int depth = math.max(3, swingDepth)
+    for k = 3 to depth
+        if not found and low[k] < low[k + 1] and low[k] < low[k - 1]
+            res := low[k]
+            found := true
+    res
+
+float fSwingHigh() =>
+    float res = high[3]
+    bool found = false
+    int depth = math.max(3, swingDepth)
+    for k = 3 to depth
+        if not found and high[k] > high[k + 1] and high[k] > high[k - 1]
+            res := high[k]
+            found := true
+    res
+
+// ------------------------------------------------------------- order state
+var int sigBar = na
+var bool pendActive = false
+var bool pendLong = false
+var float pendEntry = na
+var float pendSl = na
+var float pendTp = na
+var float pendRisk = na
+var float pendLots = na
+var bool partialDone = false
+var bool secondDone = false
+var float curSl = na
+var float curTp = na
+var float curAvg = na
+var float curRisk = na
+var int lastTry = na
+
+int lastTryBars = entryImmediately ? 1 : pendingBars
+
+// -------- pending order lifecycle
+if pendActive
+    if strategy.position_size != 0
+        // filled: adopt the order levels
+        pendActive := false
+        curAvg := pendEntry
+        curSl := pendSl
+        curTp := pendTp
+        curRisk := pendRisk
+        partialDone := false
+        secondDone := false
+    else if bar_index >= lastTry
+        strategy.cancel("L")
+        pendActive := false
+
+// -------- manage the open position (partial at 1R, break-even)
+if strategy.position_size != 0 and not pendActive
+    bool isLong = strategy.position_size > 0
+    if partial1r and not partialDone and curRisk > 0
+        float lvl = isLong ? curAvg + curRisk : curAvg - curRisk
+        if (isLong and high >= lvl) or (not isLong and low <= lvl)
+            partialDone := true
+            if be1r
+                curSl := curAvg
+                strategy.exit("final", isLong ? "L" : "S", limit=curTp, stop=curSl)
+    if useSecondEntry and not secondDone and curRisk > 0 and strategy.position_size != 0
+        float secondLvl = isLong ? curAvg - secondFrac * curRisk : curAvg + secondFrac * curRisk
+        // a simpler trigger than the Python state machine: price traded through the
+        // level and the bar closed back on the entry side (confirm on)
+        bool touchedLvl = isLong ? low <= secondLvl : high >= secondLvl
+        bool closedBack = isLong ? close > secondLvl : close < secondLvl
+        if touchedLvl and (not secondConfirm or closedBack)
+            float addQty = math.abs(strategy.position_size) * (math.max(1.0, secondMult) - 1.0)
+            if addQty > 0
+                strategy.entry(isLong ? "L2" : "S2", isLong ? strategy.long : strategy.short, qty=addQty)
+                strategy.exit("secondx", isLong ? "L2" : "S2", stop=curSl, limit=curTp)
+                secondDone := true
+
+// -------- new signal: only when flat, no pending order, day not halted
+bool canTrade = strategy.position_size == 0 and not pendActive and not dayHalted and not floorBreached
+if canTrade and (buySignal or sellSignal)
+    bool isLong = buySignal
+    float off = limitOffset
+    float entry = isLong ? (low[1] - off) : (high[1] + off)
+    float sl = isLong ? (slMode == "atr" ? entry - atrMult * atr[1] : (useLowerLowSl ? fSwingLow() : low[3]))
+                     : (slMode == "atr" ? entry + atrMult * atr[1] : (useLowerLowSl ? fSwingHigh() : high[3]))
+    float risk = isLong ? (entry - sl) : (sl - entry)
+    if risk > 0 and risk <= maxSlDist
+        float tp = isLong ? entry + tpR * risk : entry - tpR * risk
+        bool blocked = false
+        if srOn
+            float buf = srBuffer
+            float lv = isLong ? fSrNearest(1, entry + buf, tp) : fSrNearest(-1, tp, entry - buf)
+            if not na(lv)
+                if srMode == "block"
+                    blocked := true
+                else
+                    float cap = isLong ? lv - buf : lv + buf
+                    float rr = math.abs(cap - entry) / risk
+                    if rr < 0.25
+                        blocked := true
+                    else
+                        tp := cap
+        if not blocked
+            float eq = strategy.equity
+            float qty = (eq * riskPct / 100.0) / risk
+            qty := math.floor(qty / 0.01 + 1e-9) * 0.01
+            if qty < 0.01
+                qty := 0.01
+            // margin check at 1:10: notional/10 must fit in equity
+            float marginNeed = qty * entry / 10.0
+            if marginNeed <= eq
+                pendActive := true
+                pendLong := isLong
+                pendEntry := entry
+                pendSl := sl
+                pendTp := tp
+                pendRisk := risk
+                pendLots := qty
+                sigBar := bar_index
+                lastTry := bar_index + lastTryBars
+                if isLong
+                    strategy.entry("L", strategy.long, qty=qty, limit=entry, comment="SP2L long")
+                else
+                    strategy.entry("S", strategy.short, qty=qty, limit=entry, comment="SP2L short")
+                if partial1r
+                    float tp1 = isLong ? entry + risk : entry - risk
+                    strategy.exit("partial", isLong ? "L" : "S", qty_percent=50, limit=tp1, stop=sl)
+                    strategy.exit("final", isLong ? "L" : "S", limit=tp, stop=sl)
+                else
+                    strategy.exit("final", isLong ? "L" : "S", limit=tp, stop=sl)
+
+// --------------------------------------------------------------- plots (context)
+plot(ema, "EMA", color=color.new(color.orange, 40), display=display.data_window)
+plot(atr, "ATR", display=display.data_window)
+plot(strategy.equity, "Strategy equity", color=color.new(color.teal, 0), display=display.data_window)
+bgcolor(dayHalted ? color.new(color.red, 90) : color(na), title="Daily stop active")
