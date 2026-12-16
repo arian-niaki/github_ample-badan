@@ -1,0 +1,3 @@
+# week_start (UTC Monday),config file in MQL5/Files
+# one row per week; the EA loads the row with the latest date <= the current week's Monday
+2026-01-05,BTCUSD_A12_config.txt

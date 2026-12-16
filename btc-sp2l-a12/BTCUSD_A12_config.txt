@@ -1,0 +1,49 @@
+# BTCUSD - SP2L + S/R, arm "A12 Mon-Fri only"
+# Winning configuration of the weekly refit for week starting 2026-01-05
+# (config index 110 of the 280-config pool, refit score 2.1866, decay-26w).
+# Distances are ATR multiples, exactly as the Python engine uses them.
+# Point equivalents at median ATR(14) = 93.33 USD (9332.6 points):
+#   pgap 3266.4 pt, max SL distance 18665.2 pt,
+#   limit offset 186.7 pt, S/R buffer 2333.1 pt.
+# This file is read by BTCUSD_A12.mq5 (ConfigFile input). One key=value per line.
+
+pgap_atr=0.35
+spike_mult=1.0
+sl_mode=atr
+use_lowerlow_sl=1
+swing_depth=5
+atr_period=14
+atr_mult=1.0
+max_sl_atr=2.0
+tp_r=1.2
+partial_1r=1
+be_1r=0
+entry_immediately=0
+limit_offset_atr=0.02
+use_second_entry=0
+second_frac=0.66
+second_mult=2.0
+second_confirm=1
+use_candle_color=1
+use_trend=1
+max_opposite=0
+use_ema=0
+ema_len=20
+use_adx=0
+adx_len=14
+min_adx=30.0
+use_adx_rising=0
+sr_on=1
+sr_mode=block
+sr_tf=M5
+sr_before=5
+sr_after=3
+sr_min_strength=50.0
+sr_buffer_atr=0.25
+sr_cluster=0.5
+sess_start=7
+sess_end=21
+weekday_filter=mon_fri
+risk_pct=0.5
+daily_stop_pct=4.0
+total_loss_pct=10.0
