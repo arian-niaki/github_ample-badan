@@ -1,492 +1,445 @@
 #!/usr/bin/env python3
-"""BTCUSD M5 - SP2L + S/R, arm A12 (Mon-Fri only), fixed winning config.
+"""BTCUSD M5 SP2L + S/R -- WEEKLY WALK-FORWARD OPTIMIZER (A12 Mon-Fri).
 
-Standalone research script. It needs only numpy + pandas + pyarrow:
+The script re-optimizes the full strategy input space every week with only
+closed past weeks, picks the best config for the next week and trades it.
+It can also refit on the newest data and write fresh config files for the MT5
+EA / Pine defaults.
 
-    pip install -r requirements.txt
-    python btcusd_sp2l_a12.py --data btcusd_5m.parquet
-    python btcusd_sp2l_a12.py --data btcusd_5m.csv --out trades.csv
+Two modes
+---------
+Batch backtest (default):
+    python btcusd_sp2l_a12.py --data btcusd_5m.parquet --mode batch
+  Builds the 280-config candidate pool once (cached and resumable), runs the
+  weekly refit, prints the metrics under three accounting views:
+    A) profits stay in the account (no payout reset; real result +158.65%)
+    B) SGB rules, old 0.5% flat risk (12% total / 5% daily)
+    C) SGB rules with the 12% fix (recommended defaults)
 
-Input data: M5 OHLCV bars of BTCUSD with columns
-    time (or datetime/date), open, high, low, close, [volume]
-Time must be UTC (naive or tz-aware; tz-aware is converted to UTC, naive is
-assumed UTC). Rows are sorted by time and duplicates are dropped.
+Update mode (refit on latest data for next week):
+    python btcusd_sp2l_a12.py --data btcusd_5m.parquet --mode update
+  Writes BTCUSD_A12_config.txt and BTCUSD_A12_weekly.csv in --out-dir
+  (default: this script's folder). The MT5 EA reads these files.
 
-What this script does
----------------------
-1. Builds every entry from a *causal* M5 bar loop over the whole file:
-   - SP2L setup on the last closed bars (3-bar setup, gap, spike, colour),
-   - counter-trend bar filter, ATR stop, fixed 2R cap, 1.2R take profit,
-   - 50% partial at 1R, break-even off,
-   - limit entry with a 24-bar pending lifetime (no fill -> cancel),
-   - S/R block filter on an M5 pivot book (no lookahead: pivots are only
-     known sr_after bars after the pivot bar; a level must be confirmed
-     before the signal bar closes),
-   - Mon-Fri only (arm A12: no signals when the signal bar is Sat or Sun,
-     UTC), session 07:00-21:00 UTC,
-   - risk 0.5% of current equity, lot step 0.01, leverage 1:10 margin check,
-   - 4% daily loss stop from the 00:00 UTC day-start equity (peak equity
-     during the day; once hit, no new entries until the next UTC day),
-   - static 10% total loss floor from the 1000 USD start,
-   - spread 1.00 USD plus 0.20 USD slippage per side (1.40 USD round turn).
-2. Prints the full metric set and, with --out, writes one row per trade.
+Candidate pool: 200 random configurations from the full input space, scored on
+the warm-up weeks only, plus 80 mutations around the best 8. Candidate configs
+are pure functions of the seed, not of the future. The saved cache is
+`cache/pool.npz` + `cache/pool.json`; delete the cache or pass --rebuild to
+start again. Each chunk of 10 simulated configs is checkpointed, so an
+interrupted build resumes where it stopped.
 
-This is the fixed winning configuration (config 110, the week 2026-01-05
-weekly refit, 2020-01-01 .. 2026-01-05). It does NOT re-optimise every week.
-For the weekly refit and the -138.3% style SGB sweep use the research repo
-(the weekly CSV in this package lists the week -> config schedule).
+Input data: M5 OHLCV for BTCUSD, UTC, columns time (or datetime/date/timestamp),
+open, high, low, close, optional volume. .parquet or .csv.
+Requires only numpy, pandas, pyarrow.
 """
-
 from __future__ import annotations
 
 import argparse
-import math
+import json
 import sys
+import time
+import zlib
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-# ---------------------------------------------------------------- winning config
-CFG = dict(
-    symbol="BTCUSD",
-    pgap_atr=0.35366446694795275,   # "= 3266.4 points" in the README text
-    spike_mult=1.0,
-    sl_mode="atr",
-    use_lowerlow_sl=1,
-    swing_depth=5,
-    atr_period=14,
-    atr_mult=1.0,
-    max_sl_atr=2.0,
-    tp_r=1.2,
-    partial_1r=1,
-    be_1r=0,
-    entry_immediately=0,
-    pending_bars=24,
-    limit_offset_atr=0.02,
-    use_second_entry=0,
-    second_frac=0.66,
-    second_mult=2.0,
-    second_confirm=1,
-    use_candle_color=1,
-    use_trend=1,
-    max_opposite=0,
-    use_ema=0,
-    ema_len=20,
-    use_adx=0,
-    adx_len=14,
-    min_adx=30.0,
-    use_adx_rising=0,
-    sr_on=1,
-    sr_mode="block",
-    sr_tf="M5",
-    sr_before=5,
-    sr_after=3,
-    sr_min_strength=50.0,
-    sr_buffer_atr=0.25,
-    sr_cluster=0.5,
-    sess_start=7,
-    sess_end=21,
-    weekday_filter="mon_fri",
-    risk_pct=0.5,
-    daily_stop_pct=4.0,
-    total_loss_pct=10.0,
-)
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 
-START_BALANCE = 1000.0
-LEVERAGE = 10.0
-LOT_STEP = 0.01
-MIN_LOT = 0.01
-SPREAD = 1.0
-SLIP = 0.20
-COST = SPREAD + 2.0 * SLIP
-POINT = 0.01
-BARS_PER_DAY = 288
+# GitHub-friendly fallback: if the sp2l_engine folder is missing next to this
+# file (for example after copying only the script and sp2l_engine.b64 from the
+# repository), unpack the compressed engine once from sp2l_engine.b64.
+if not (HERE / "sp2l_engine" / "strategy.py").exists() and (HERE / "sp2l_engine.b64").exists():
+    import base64 as _b64
+    import json as _json
+    import lzma as _lzma
+    _raw = _lzma.decompress(_b64.b64decode((HERE / "sp2l_engine.b64").read_text()))
+    _files = _json.loads(_raw.decode())
+    (HERE / "sp2l_engine").mkdir(exist_ok=True)
+    for _name, _text in _files.items():
+        (HERE / "sp2l_engine" / _name).write_text(_text)
+
+from sp2l_engine import data as D            # noqa: E402
+from sp2l_engine import space as S           # noqa: E402
+from sp2l_engine import strategy as ST       # noqa: E402
+from sp2l_engine import walkforward as WF    # noqa: E402
+from sp2l_engine import sgb as SGB           # noqa: E402
+
+SYM = "BTCUSD"
+SEED = 20261213
+N_COARSE = 200
+N_REFINE = 80
+SIZES = [1000.0, 5000.0, 10000.0, 25000.0]
+IDLE_WEEKS = 4
+ACTIVITY_WEEKS = 4
+
+# Recommended 12% fix defaults (SGB_REPORT.md section "12% fix")
+RISK_PCT = 0.5
+RISK_LOW_PCT = 0.2
+FLOOR_BUFFER_PCT = 1.0
+FLOOR_GUARD_RISK_PCT = 0.1
 
 
-def load_bars(path):
-    if path.lower().endswith((".parquet", ".pq")):
-        df = pd.read_parquet(path)
+# ------------------------------------------------------------------ data
+def load_bars(path: str) -> pd.DataFrame:
+    p = Path(path)
+    if p.suffix.lower() in (".parquet", ".pq"):
+        df = pd.read_parquet(p)
     else:
-        df = pd.read_csv(path)
+        df = pd.read_csv(p)
     cols = {str(c).strip().lower(): c for c in df.columns}
-    t = cols.get("time") or cols.get("datetime") or cols.get("date") or cols.get("timestamp")
-    if t is None:
-        raise SystemExit("no time column (time/datetime/date/timestamp)")
-    out = pd.DataFrame({
-        "time": pd.to_datetime(df[t], utc=True),
-        "open": pd.to_numeric(df[cols["open"]]).astype(float),
-        "high": pd.to_numeric(df[cols["high"]]).astype(float),
-        "low": pd.to_numeric(df[cols["low"]]).astype(float),
-        "close": pd.to_numeric(df[cols["close"]]).astype(float),
-    })
-    if "volume" in cols:
-        out["volume"] = pd.to_numeric(df[cols["volume"]]).astype(float)
-    out = out.dropna().drop_duplicates("time").sort_values("time").reset_index(drop=True)
-    return out
-
-
-def atr_wilder(h, l, c, period):
-    n = len(c)
-    tr = np.empty(n)
-    tr[0] = h[0] - l[0]
-    tr[1:] = np.maximum.reduce([h[1:] - l[1:], np.abs(h[1:] - c[:-1]), np.abs(l[1:] - c[:-1])])
-    out = np.full(n, np.nan)
-    if n < period:
-        return out
-    out[period - 1] = tr[:period].mean()
-    for i in range(period, n):
-        out[i] = (out[i - 1] * (period - 1) + tr[i]) / period
-    return out
-
-
-def build_sr_book(high, low, close, atr, before=5, after=3, max_age=5.0,
-                  cluster=0.5, broken=0.5, min_strength=50.0):
-    """Causal snapshot of the S/R book at each bar close. Simplified: no
-    clustering bonus and no reaction score (stated in README_FA)."""
-    n = len(close)
-    snaps = [None] * n
-    levels = []  # [price, kind, born_bar, tol, touches, outside]
-    for i in range(n):
-        a = atr[i]
-        if np.isfinite(a) and a > 0:
-            tol_new = cluster * a
-            for lv in levels:
-                p = lv[0]
-                tol = lv[3]
-                touched = low[i] <= p + tol and high[i] >= p - tol
-                outside = abs(close[i] - p) > 1.5 * tol
-                if touched and lv[5]:
-                    lv[4] += 1
-                    lv[5] = False
-                if outside:
-                    lv[5] = True
-                if (i - lv[2]) > max_age * BARS_PER_DAY:
-                    lv[6] = True
-                if lv[1] > 0 and close[i] > p + broken * a:
-                    lv[6] = True
-                if lv[1] < 0 and close[i] < p - broken * a:
-                    lv[6] = True
-            levels = [lv for lv in levels if not lv[6]]
-            # pivot at i - after is confirmed at bar i
-            p_idx = i - after
-            if p_idx >= before:
-                lo_w = p_idx - before
-                hi_w = p_idx + after
-                piv_h = high[p_idx]
-                piv_l = low[p_idx]
-                is_h = True
-                is_l = True
-                for k in range(lo_w, hi_w + 1):
-                    if high[k] > piv_h or (high[k] == piv_h and k != p_idx):
-                        is_h = False
-                    if low[k] < piv_l or (low[k] == piv_l and k != p_idx):
-                        is_l = False
-                for kind, price, ok in ((1, piv_h, is_h), (-1, piv_l, is_l)):
-                    if not ok:
-                        continue
-                    dup = any(lv[1] == kind and abs(lv[0] - price) <= tol_new for lv in levels)
-                    if dup:
-                        continue
-                    levels.append([price, kind, i, tol_new, 0, True, False])
-        # snapshot after the close of bar i (for the next signal bar)
-        if levels:
-            snaps[i] = [(lv[0], lv[1], lv[2], lv[3], lv[4]) for lv in levels]
-        else:
-            snaps[i] = []
-    return snaps
-
-
-def sr_blocked(snapshot, entry, tp, risk, atr_sig, buf_mult, mode, min_strength, bar,
-               max_age=5.0):
-    buf = buf_mult * atr_sig
-    if mode == "block":
-        lo, hi = entry + buf, tp
-        if mode == "block" and entry > tp:  # short: entry > tp
-            lo, hi = tp, entry - buf
+    if not isinstance(df.index, pd.DatetimeIndex):
+        t = cols.get("time") or cols.get("datetime") or cols.get("date") or cols.get("timestamp")
+        if t is None:
+            raise SystemExit("no time column (time/datetime/date/timestamp)")
+        out = pd.DataFrame({"time": pd.to_datetime(df[t], utc=True)})
+        for c in ("open", "high", "low", "close"):
+            if c not in cols:
+                raise SystemExit(f"no {c} column")
+            out[c] = pd.to_numeric(df[cols[c]], errors="coerce")
+        if "volume" in cols:
+            out["volume"] = pd.to_numeric(df[cols["volume"]], errors="coerce").fillna(0.0)
+        df = out.set_index("time")
     else:
-        lo, hi = entry + buf, tp
-        if entry > tp:
-            lo, hi = tp, entry - buf
-    best = None
-    for p, kind, born, tol, touches in snapshot:
-        if p <= lo or p >= hi:
+        df = df.copy()
+        if "volume" not in df.columns:
+            df["volume"] = 0.0
+    df.index = pd.to_datetime(df.index, utc=True).as_unit("ns")
+    for c in ("open", "high", "low", "close"):
+        df[c] = pd.to_numeric(df[c], errors="coerce").astype(float)
+    df = df[["open", "high", "low", "close", "volume"]].dropna(
+        subset=["open", "high", "low", "close"])
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    return df
+
+
+def fingerprint(df: pd.DataFrame) -> dict:
+    return dict(bars=int(len(df)), first=str(df.index.min()), last=str(df.index.max()),
+                last_ns=int(df.index.max().value))
+
+
+# ---------------------------------------------------------- candidate pool
+def make_coarse(rng, n=N_COARSE):
+    return [S.sample(rng, 1) for _ in range(n)]
+
+
+def add_refine(cfgs, rows, rng):
+    """Add 80 mutations around the best 8 warm-up configs (deterministic)."""
+    warm = np.zeros(len(cfgs))
+    wc = np.zeros(len(cfgs))
+    for r in rows:
+        a, w = int(r[0]), int(r[1])
+        if a < len(cfgs) and w < WF.FIRST_TRADE_IDX:
+            warm[a] += r[3] * r[7]
+            wc[a] += 1
+    rank = np.argsort(-(warm / np.maximum(wc, 1)))
+    for k in range(min(8, len(rank))):
+        base = cfgs[int(rank[k])]
+        for _ in range(max(1, N_REFINE // 8)):
+            cfgs.append(S.mutate(base, rng, n=int(rng.integers(1, 3))))
+    return cfgs
+
+
+def simulate_rows(cfgs, start_idx, existing_rows, cache_dir: Path, chunk: int = 10):
+    """Simulate configs from start_idx with checkpointing (resumable)."""
+    rows = list(existing_rows)
+    ctx = ST.context(SYM)
+    end = WF.LAST_WEEK + pd.Timedelta(weeks=1)
+    partial = cache_dir / "partial.npz"
+    t0 = time.time()
+    for a in range(start_idx, len(cfgs)):
+        res = ST.simulate(ctx, cfgs[a], WF.FIRST_WEEK, end, collect=True,
+                          balance=WF.POOL_BALANCE, min_lot_mode="frac", swap_on=False)
+        for t in res["trade_list"] or []:
+            rows.append((a, WF._week_of(t.exit_ns), t.risk_price, t.r_mult,
+                         t.entry_ns, t.exit_ns, t.entry, t.entered_q, t.side, t.signal_bar))
+        if (a + 1) % chunk == 0 or a + 1 == len(cfgs):
+            arr = np.array(rows, float) if rows else np.zeros((0, 10))
+            np.savez_compressed(partial, cfg=arr[:, 0].astype(np.int16),
+                                wk=arr[:, 1].astype(np.int16), r0=arr[:, 2],
+                                r=arr[:, 3], t_in=arr[:, 4].astype(np.int64),
+                                t_out=arr[:, 5].astype(np.int64), px=arr[:, 6],
+                                mult=arr[:, 7], side=arr[:, 8].astype(np.int64),
+                                sbar=arr[:, 9].astype(np.int32))
+            print(f"  simulated {a + 1}/{len(cfgs)} configs, {len(rows)} trades "
+                  f"({time.time() - t0:.0f}s this run)", flush=True)
+    return rows
+
+
+def load_or_build_pool(cache_dir: Path, rebuild: bool = False):
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    final_npz = cache_dir / "pool.npz"
+    final_meta = cache_dir / "pool.json"
+    fp = fingerprint(D.load_m5(SYM))
+    if final_npz.exists() and final_meta.exists() and not rebuild:
+        meta = json.loads(final_meta.read_text())
+        if meta.get("fingerprint") == fp and len(meta.get("configs", [])) == N_COARSE + N_REFINE:
+            z = np.load(final_npz)
+            arrs = {k: z[k] for k in z.files}
+            cfgs = [S.from_json(d) for d in meta["configs"]]
+            print(f"pool loaded from cache: {len(cfgs)} configs, {len(arrs['cfg'])} trades", flush=True)
+            return WF.Pool(cfgs, arrs["cfg"], arrs["wk"], arrs["r0"], arrs["r"], arrs["t_in"],
+                           arrs["t_out"], arrs["px"], arrs["mult"], arrs["side"], arrs["sbar"]), fp
+
+    partial = cache_dir / "partial.npz"
+    pmeta = cache_dir / "partial.json"
+    rng = np.random.default_rng(SEED + zlib.crc32(SYM.encode()) % 100_000)
+    cfgs = make_coarse(rng)
+    rows: list[tuple] = []
+    done = 0
+    if partial.exists() and pmeta.exists() and not rebuild:
+        pm = json.loads(pmeta.read_text())
+        if pm.get("fingerprint") == fp and pm.get("done", 0) <= N_COARSE:
+            z = np.load(partial)
+            rows = [tuple(x) for x in zip(z["cfg"], z["wk"], z["r0"], z["r"], z["t_in"],
+                                          z["t_out"], z["px"], z["mult"], z["side"], z["sbar"])]
+            done = int(pm["done"])
+            print(f"resuming pool build at {done}/{N_COARSE}", flush=True)
+    if done < N_COARSE:
+        rows = simulate_rows(cfgs, done, rows, cache_dir)
+        done = N_COARSE
+        pmeta.write_text(json.dumps(dict(fingerprint=fp, done=done)))
+    # top-8 mutations: same rng state as a cold build (200 samples consumed)
+    cfgs = add_refine(cfgs, rows, rng)
+    # resume the refine phase if partial has rows for configs >= N_COARSE
+    done_all = N_COARSE
+    if partial.exists() and not rebuild:
+        z = np.load(partial)
+        if len(z["cfg"]) and int(np.max(z["cfg"])) >= N_COARSE:
+            keep = z["cfg"] >= N_COARSE
+            if keep.any():
+                done_all = max(done_all, int(np.max(z["cfg"][keep])) + 1)
+                rows = [r for r in rows if r[0] < N_COARSE]
+                rows += [tuple(x) for x in zip(z["cfg"][keep], z["wk"][keep], z["r0"][keep],
+                                               z["r"][keep], z["t_in"][keep], z["t_out"][keep],
+                                               z["px"][keep], z["mult"][keep], z["side"][keep],
+                                               z["sbar"][keep])]
+                print(f"resuming refine at {done_all}/{N_COARSE + N_REFINE}", flush=True)
+    if done_all < len(cfgs):
+        rows = simulate_rows(cfgs, done_all, rows, cache_dir)
+    arr = np.array(rows, float) if rows else np.zeros((0, 10))
+    arrs = dict(cfg=arr[:, 0].astype(np.int16), wk=arr[:, 1].astype(np.int16),
+                r0=arr[:, 2], r=arr[:, 3], t_in=arr[:, 4].astype(np.int64),
+                t_out=arr[:, 5].astype(np.int64), px=arr[:, 6], mult=arr[:, 7],
+                side=arr[:, 8].astype(np.int64), sbar=arr[:, 9].astype(np.int32))
+    np.savez_compressed(final_npz, **arrs)
+    final_meta.write_text(json.dumps(dict(fingerprint=fp, configs=[S.to_json(c) for c in cfgs])))
+    if partial.exists():
+        partial.unlink()
+    if pmeta.exists():
+        pmeta.unlink()
+    print(f"pool complete: {len(cfgs)} configs, {len(arrs['cfg'])} trades", flush=True)
+    return WF.Pool(cfgs, arrs["cfg"], arrs["wk"], arrs["r0"], arrs["r"], arrs["t_in"],
+                   arrs["t_out"], arrs["px"], arrs["mult"], arrs["side"], arrs["sbar"]), fp
+
+
+# ------------------------------------------------------------ weekly refit
+def a12_mask(pool) -> np.ndarray:
+    ctx = ST.context(SYM)
+    dow = ctx.dow[np.clip(pool.sbar.astype(np.int64), 0, len(ctx.dow) - 1)]
+    return (dow >= 0) & (dow <= 4)
+
+
+def view_mask(pool, mask: np.ndarray):
+    pv = WF.Pool(pool.cfgs, pool.cfg[mask], pool.wk[mask], pool.r0[mask], pool.r[mask],
+                 pool.t_in[mask], pool.t_out[mask], pool.px[mask], pool.mult[mask],
+                 pool.side[mask], pool.sbar[mask])
+    # _fragments is only needed for old replay; keep it for safety
+    return pv
+
+
+def assign_weekly(pv, idle_weeks: int = 0, activity_weeks: int = 4):
+    assign: list[int] = []
+    reasons: list[str] = []
+    inc = None
+    last_trade_w = -999
+    for w in range(len(WF.WEEKS)):
+        if w < WF.FIRST_TRADE_IDX:
+            k, sc, why = WF.choose(pv, w, None)
+            assign.append(k)
+            reasons.append("warm-up")
+            inc = k
             continue
-        sc = 10.0 + min(35.0, max(0.0, touches - 1.0) * 12.0)
-        age_days = (bar - born) / BARS_PER_DAY
-        sc += max(0.0, 25.0 * (1.0 - age_days / max_age))
-        if sc < min_strength:
-            continue
-        is_long = entry < tp
-        if is_long and kind != 1:
-            continue
-        if (not is_long) and kind != -1:
-            continue
-        if best is None:
-            best = p
-        elif is_long:
-            best = min(best, p)
+        if idle_weeks and w - last_trade_w >= idle_weeks:
+            ok = WF.gate(pv, w)
+            Cw = pv.C[:, max(0, w - activity_weeks):w].sum(axis=1)
+            Rw = pv.R[:, max(0, w - activity_weeks):w].sum(axis=1)
+            score = np.where(ok, Cw * 100.0 + np.clip(Rw, -100.0, 100.0), -1e9)
+            k = int(np.argmax(score))
+            why = "idle fallback (most active qualified config)"
         else:
-            best = max(best, p)
-    if best is None:
-        return False, tp
-    if mode == "block":
-        return True, tp
-    cap = best - buf if entry < tp else best + buf
-    if abs(cap - entry) / risk < 0.25:
-        return True, tp
-    return False, cap
+            k, sc, why = WF.choose(pv, w, inc if inc is not None else None)
+        assign.append(k)
+        reasons.append(why)
+        inc = k
+        if pv.C[k, w] > 0:
+            last_trade_w = w
+    return assign, reasons
 
 
-def run(df, cfg):
-    t = df["time"].to_numpy()
-    o = df["open"].to_numpy(float)
-    h = df["high"].to_numpy(float)
-    l = df["low"].to_numpy(float)
-    c = df["close"].to_numpy(float)
-    n = len(c)
-    atr = atr_wilder(h, l, c, int(cfg["atr_period"]))
-    snaps = build_sr_book(h, l, c, atr, cfg["sr_before"], cfg["sr_after"],
-                          cluster=cfg["sr_cluster"], min_strength=cfg["sr_min_strength"]) if cfg["sr_on"] else [None] * n
-
-    trades = []
-    equity = START_BALANCE
-    day_key = None
-    day_start_equity = START_BALANCE
-    day_halted = False
-    day_peak = START_BALANCE
-    pending = None
-    pos = None
-    margin_skips = 0
-    floor = START_BALANCE * (1.0 - cfg["total_loss_pct"] / 100.0)
-
-    def close_pos(exit_price, exit_time, reason, b_frac=1.0):
-        nonlocal equity, pos
-        if pos is None:
-            return
-        qty = pos["qty"] * b_frac
-        side = 1 if pos["dir"] > 0 else -1
-        exit_px = exit_price - side * (SLIP + SPREAD / 2.0)
-        pnl = side * (exit_px - pos["entry"]) * qty - 0.0
-        equity += pnl
-        trades.append(dict(entry_time=pos["entry_time"], exit_time=exit_time, dir=pos["dir"],
-                           entry=pos["entry"], exit=exit_px, qty=qty, risk=pos["risk"],
-                           pnl=pnl, reason=reason, balance=equity, trade_risk=pos["trade_risk"]))
-        if b_frac >= 1.0:
-            pos = None
-
-    for i in range(1, n):
-        # day rollover (UTC)
-        d = int(t[i] // 86400)
-        if d != day_key:
-            day_key = d
-            day_start_equity = equity
-            day_peak = equity
-            day_halted = False
-            pending = None
-
-        # pending limit order fills during bar i (limit is below the market for a buy)
-        if pending is not None and pos is None:
-            side = pending["dir"]
-            entry = pending["entry"]
-            if (side > 0 and l[i] <= entry) or (side < 0 and h[i] >= entry):
-                pos = dict(pending)
-                pos["entry_time"] = t[i]
-                pos["qty"] = pending["qty"]
-                pos["remaining"] = pending["qty"]
-                pos["partial_done"] = False
-                pos["sl"] = pending["sl"]
-                pos["tp"] = pending["tp"]
-                pos["be"] = False
-                pending = None
-            elif i - pending["bar"] >= cfg["pending_bars"]:
-                pending = None
-
-        # manage an open position
-        if pos is not None:
-            side = pos["dir"]
-            # pessimistic order inside one bar: stop first, then target
-            if side > 0:
-                hit_sl = l[i] <= pos["sl"]
-            else:
-                hit_sl = h[i] >= pos["sl"]
-            # partial at 1R
-            if not pos["partial_done"] and cfg["partial_1r"] and pos["qty"] > MIN_LOT * 1.01:
-                lvl = pos["entry"] + side * pos["risk"]
-                hit1 = (side > 0 and h[i] >= lvl) or (side < 0 and l[i] <= lvl)
-                if hit1 and not hit_sl:
-                    half = math.floor((pos["qty"] * 0.5) / LOT_STEP + 1e-9) * LOT_STEP
-                    if half >= MIN_LOT and half < pos["qty"]:
-                        close_pos(lvl, t[i], "partial_1r", b_frac=half / pos["qty"])
-                        # close_pos with b_frac<1 keeps pos but qty reduced below
-                        pos["qty"] -= half
-                        pos["partial_done"] = True
-                        if cfg["be_1r"]:
-                            pos["sl"] = pos["entry"]
-                            pos["be"] = True
-            if pos is not None:
-                if hit_sl:
-                    close_pos(pos["sl"], t[i], "stop")
-                else:
-                    hit_tp = (side > 0 and h[i] >= pos["tp"]) or (side < 0 and l[i] <= pos["tp"])
-                    if hit_tp:
-                        close_pos(pos["tp"], t[i], "take_profit", b_frac=1.0)
-        if pos is not None:
-            continue
-        if pending is not None:
-            continue
-
-        # daily stop and static floor
-        if (not day_halted) and cfg["daily_stop_pct"] > 0 and day_start_equity > 0:
-            if equity <= day_start_equity * (1.0 - cfg["daily_stop_pct"] / 100.0):
-                day_halted = True
-        if day_halted or equity < floor:
-            continue
-
-        # signal on the last closed bar: bar i-1 is the signal bar (index s)
-        s = i - 1
-        if s < 4 or not np.isfinite(atr[s]) or not np.isfinite(atr[s - 1]):
-            continue
-        dt = pd.Timestamp(t[s])
-        if dt.dayofweek >= 5:  # Saturday/Sunday UTC
-            continue
-        if not (cfg["sess_start"] <= dt.hour < cfg["sess_end"]):
-            continue
-        a_s = atr[s]
-        a_p = atr[s - 1]
-        pgap = cfg["pgap_atr"] * a_s
-        condB = (c[s] > c[s - 1] and o[s] > o[s - 1] and c[s - 1] > c[s - 2] and o[s - 1] > o[s - 2]
-                 and l[s] > h[s - 2] + pgap and l[s - 1] > l[s - 2] and l[s] > l[s - 1]
-                 and (c[s - 1] - o[s - 1]) > cfg["spike_mult"] * (c[s] - o[s])
-                 and (c[s - 1] - o[s - 1]) > cfg["spike_mult"] * (c[s - 2] - o[s - 2]))
-        condS = (c[s] < c[s - 1] and o[s] < o[s - 1] and c[s - 1] < c[s - 2] and o[s - 1] < o[s - 2]
-                 and h[s] < l[s - 2] - pgap and h[s - 1] < h[s - 2] and h[s] < h[s - 1]
-                 and (o[s - 1] - c[s - 1]) > cfg["spike_mult"] * (o[s] - c[s])
-                 and (o[s - 1] - c[s - 1]) > cfg["spike_mult"] * (o[s - 2] - c[s - 2]))
-        if cfg["use_candle_color"]:
-            condB = condB and c[s] > o[s] and c[s - 1] > o[s - 1] and c[s - 2] > o[s - 2]
-            condS = condS and c[s] < o[s] and c[s - 1] < o[s - 1] and c[s - 2] < o[s - 2]
-        # counter-trend bars ending at the signal bar
-        cb = 0
-        k = s
-        while k >= 1 and h[k] <= h[k - 1]:
-            cb += 1
-            k -= 1
-        cs = 0
-        k = s
-        while k >= 1 and l[k] >= l[k - 1]:
-            cs += 1
-            k -= 1
-        if cfg["use_trend"]:
-            condB = condB and cb <= cfg["max_opposite"]
-            condS = condS and cs <= cfg["max_opposite"]
-        if not (condB or condS):
-            continue
-        direction = 1 if condB else -1
-        off = cfg["limit_offset_atr"] * a_p
-        entry = l[s] - off if direction > 0 else h[s] + off
-        if cfg["sl_mode"] == "atr":
-            sl = entry - cfg["atr_mult"] * a_p if direction > 0 else entry + cfg["atr_mult"] * a_p
-        else:
-            sw = l[s - 2] if direction > 0 else h[s - 2]
-            for kk in range(s - 2, max(1, s - 2 - cfg["swing_depth"]), -1):
-                if direction > 0 and l[kk] < l[kk - 1] and l[kk] < l[kk + 1]:
-                    sw = l[kk]
-                    break
-                if direction < 0 and h[kk] > h[kk - 1] and h[kk] > h[kk + 1]:
-                    sw = h[kk]
-                    break
-            sl = sw
-        risk = entry - sl if direction > 0 else sl - entry
-        if risk <= 0 or risk > cfg["max_sl_atr"] * a_p:
-            continue
-        tp = entry + cfg["tp_r"] * risk if direction > 0 else entry - cfg["tp_r"] * risk
-        if cfg["sr_on"]:
-            blocked, tp = sr_blocked(snaps[s], entry, tp, risk, a_s, cfg["sr_buffer_atr"],
-                                     cfg["sr_mode"], cfg["sr_min_strength"], s)
-            if blocked:
-                continue
-        qty = (equity * cfg["risk_pct"] / 100.0) / risk
-        qty = math.floor(qty / LOT_STEP + 1e-9) * LOT_STEP
-        if qty < MIN_LOT:
-            qty = MIN_LOT
-        margin_need = qty * entry / LEVERAGE
-        if margin_need > equity:
-            margin_skips += 1
-            continue
-        trade_risk_pct = (qty * risk) / equity * 100.0 if equity > 0 else 0.0
-        pending = dict(dir=direction, entry=entry, sl=sl, tp=tp, risk=risk, qty=qty,
-                       trade_risk=trade_risk_pct, bar=i)
-
-    tdf = pd.DataFrame(trades)
-    return tdf, margin_skips
+def rows_for(pool, mask, assign):
+    fw = WF.FIRST_TRADE_IDX
+    a = np.asarray(assign, np.int64)
+    sel = mask & (pool.wk >= fw) & (a[np.clip(pool.wk, 0, len(a) - 1)] == pool.cfg)
+    idx = np.nonzero(sel)[0]
+    return dict(t_in=pool.t_in[idx], t_out=pool.t_out[idx], r=pool.r[idx],
+                r0=pool.r0[idx], mult=pool.mult[idx], px=pool.px[idx],
+                side=pool.side[idx], week=pool.wk[idx], idx=idx)
 
 
-def metrics(tdf, n_bars, start_time, end_time):
-    if tdf.empty:
-        return dict(trades=0)
-    pnl = tdf["pnl"].to_numpy(float)
-    equity = START_BALANCE + np.cumsum(pnl)
-    peak = np.maximum.accumulate(np.concatenate([[START_BALANCE], equity]))
-    dd = (peak - np.concatenate([[START_BALANCE], equity])) / peak
-    wins = pnl > 0
-    gross_win = pnl[wins].sum()
-    gross_loss = -pnl[~wins].sum()
-    et = pd.to_datetime(tdf["exit_time"], utc=True)
-    day = et.dt.floor("D")
-    day_pnl = pnl_group = pd.Series(pnl).groupby(day.values).sum()
-    day_ret = day_pnl / np.concatenate([[START_BALANCE], equity])[np.arange(len(day_pnl))] if len(day_pnl) else np.array([])
-    # daily return with running start-of-day equity
-    eq_prev = START_BALANCE
-    dret = []
-    for d, v in day_pnl.items():
-        dret.append(v / eq_prev)
-        eq_prev += v
-    dret = np.array(dret)
-    months = et.dt.to_period("M").astype(str).values
-    m_pnl = pd.Series(pnl).groupby(months).sum()
-    # month return relative to equity at the start of the month
-    run = START_BALANCE
-    mret = []
-    for m, v in m_pnl.items():
-        mret.append(v / run)
-        run += v
-    mret = np.array(mret)
-    return dict(
-        trades=int(len(tdf)), wins=int(wins.sum()), losses=int((~wins).sum()),
-        win_pct=float(wins.mean() * 100.0), net_pct=float((equity[-1] / START_BALANCE - 1.0) * 100.0),
-        final_equity=float(equity[-1]), profit_factor=float(gross_win / gross_loss) if gross_loss > 0 else float("inf"),
-        max_dd_pct=float(dd.max() * 100.0), worst_day_pct=float(dret.min() * 100.0) if len(dret) else 0.0,
-        daily_fail_days=int((dret <= -0.05).sum()) if len(dret) else 0,
-        total_fail=bool(equity[-1] < START_BALANCE * 0.88 or float(dd.max()) > 0.12),
-        pos_months=int((mret > 0).sum()), neg_months=int((mret < 0).sum()),
-        months=int(len(mret)), avg_month_pct=float(mret.mean() * 100.0) if len(mret) else 0.0,
-        avg_win=float(pnl[wins].mean()) if wins.any() else 0.0, avg_loss=float(pnl[~wins].mean()) if (~wins).any() else 0.0,
-    )
+def next_week_choice(pv, assign, w_next: int):
+    inc = assign[-1]
+    last_trade_w = -999
+    for w, k in enumerate(assign):
+        if w < len(WF.WEEKS) and pv.C[k, w] > 0:
+            last_trade_w = w
+    if w_next - last_trade_w >= IDLE_WEEKS:
+        ok = WF.gate(pv, w_next)
+        Cw = pv.C[:, max(0, w_next - ACTIVITY_WEEKS):w_next].sum(axis=1)
+        Rw = pv.R[:, max(0, w_next - ACTIVITY_WEEKS):w_next].sum(axis=1)
+        score = np.where(ok, Cw * 100.0 + np.clip(Rw, -100.0, 100.0), -1e9)
+        k = int(np.argmax(score))
+        if score[k] > -1e8:
+            return k, 0.0, "idle fallback (most active qualified config)"
+    return WF.choose(pv, w_next, inc)
+
+
+# --------------------------------------------------------------- reports
+def _print_metrics(title, led, extra=""):
+    print(f"  {title:38s} net {led['net_pct']:+7.2f}%  withdrawn {led['withdrawn']:9.2f}  "
+          f"min eq {led['min_equity']:9.2f}/{led['floor']:7.0f}  "
+          f"12% {'PASS' if led['pass_total'] else 'FAIL'}  "
+          f"5% {'PASS' if led['pass_daily'] else 'FAIL'}  "
+          f"pos months {led['positive_months']:2d}/{led['months']}  "
+          f"worst day {led['worst_day']:+5.2f}%  gap {led['max_gap_days']:4.1f}d{extra}"
+          , flush=True)
+
+
+def run_batch(pool, mask, out_dir: Path):
+    pv = view_mask(pool, mask)
+    assign_std, why_std = assign_weekly(pv, idle_weeks=0)
+    assign_fix, why_fix = assign_weekly(pv, idle_weeks=IDLE_WEEKS)
+    rows_std = rows_for(pool, mask, assign_std)
+    rows_fix = rows_for(pool, mask, assign_fix)
+    print(f"\n=== BTCUSD weekly walk-forward refit, A12 Mon-Fri, {len(WF.WEEKS) - WF.FIRST_TRADE_IDX} traded weeks ===")
+    print("A) Profits stay in the account (no payout reset; real result +158.65% at 1000 USD)")
+    for acct in SIZES:
+        led = SGB.sgb_ledger(SYM, rows_std, SGB.SgbRules(account=acct, payout=False,
+                                                          risk_pct=0.5))
+        _print_metrics(f"account {acct:,.0f} USD", led)
+    print("\nB) SGB rules, old 0.5% flat risk (payout every 14 days, 12% total / 5% daily)")
+    for acct in SIZES:
+        led = SGB.sgb_ledger(SYM, rows_std, SGB.SgbRules(account=acct, risk_pct=0.5))
+        _print_metrics(f"account {acct:,.0f} USD", led)
+    print("\nC) SGB rules + recommended 12% fix (0.5% above initial, 0.2% below, "
+          "1% floor guard, 0.1% survival risk, 4-week idle fallback)")
+    for acct in SIZES:
+        rules = SGB.SgbRules(account=acct, risk_pct=RISK_PCT,
+                             risk_below_initial_pct=RISK_LOW_PCT,
+                             floor_buffer_pct=FLOOR_BUFFER_PCT,
+                             floor_guard_risk_pct=FLOOR_GUARD_RISK_PCT)
+        led = SGB.sgb_ledger(SYM, rows_fix, rules)
+        _print_metrics(f"account {acct:,.0f} USD", led)
+    # weekly log
+    log = []
+    for w in range(len(WF.WEEKS)):
+        log.append(dict(week=w, week_start=str(WF.WEEKS[w].date()), label=WF.LABELS[w],
+                        cfg_std=int(assign_std[w]), cfg_fixed=int(assign_fix[w]),
+                        reason_fixed=why_fix[w]))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(log).to_csv(out_dir / "weekly_refit_log.csv", index=False)
+    print(f"\nweekly refit log: {out_dir / 'weekly_refit_log.csv'}")
+
+
+def config_text(cfg, week_str: str, idx: int, why: str) -> str:
+    L = [
+        f"# BTCUSD - SP2L + S/R, arm \"A12 Mon-Fri only\"",
+        f"# Weekly walk-forward refit for week starting {week_str} (UTC Monday)",
+        f"# config index {idx} of {N_COARSE + N_REFINE}, reason: {why}",
+        "# Generated by btcusd_sp2l_a12.py --mode update",
+        "# Recommended SGB 12% fix defaults are included at the bottom.",
+        "",
+    ]
+    keys = ["pgap_atr", "spike_mult", "sl_mode", "use_lowerlow_sl", "swing_depth",
+            "atr_period", "atr_mult", "max_sl_atr", "tp_r", "partial_1r", "be_1r",
+            "entry_immediately", "pending_bars", "limit_offset_atr", "use_second_entry",
+            "second_frac", "second_mult", "second_confirm", "use_candle_color",
+            "use_trend", "max_opposite", "use_ema", "ema_len", "use_adx", "adx_len",
+            "min_adx", "use_adx_rising", "sr_on", "sr_mode", "sr_tf", "sr_before",
+            "sr_after", "sr_min_strength", "sr_buffer_atr", "sr_cluster"]
+    from dataclasses import asdict
+    d = asdict(cfg)
+    for k in keys:
+        if k in d:
+            L.append(f"{k}={d[k]}")
+    L += [
+        f"sess_start={cfg.sess_start}",
+        f"sess_end={cfg.sess_end}",
+        "weekday_filter=mon_fri",
+        f"risk_pct={RISK_PCT}",
+        f"risk_low_pct={RISK_LOW_PCT}",
+        f"floor_buffer_pct={FLOOR_BUFFER_PCT}",
+        f"floor_guard_risk_pct={FLOOR_GUARD_RISK_PCT}",
+        "daily_stop_pct=5.0",
+        "total_loss_pct=12.0",
+        "",
+    ]
+    return "\n".join(L)
+
+
+def run_update(pool, mask, out_dir: Path):
+    pv = view_mask(pool, mask)
+    assign, _ = assign_weekly(pv, idle_weeks=IDLE_WEEKS)
+    w_next = len(WF.WEEKS)
+    k, score, why = next_week_choice(pv, assign, w_next)
+    next_monday = WF.LAST_WEEK + pd.Timedelta(weeks=1)
+    week_str = str(next_monday.date())
+    cfg = pool.cfgs[int(k)]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = out_dir / "BTCUSD_A12_config.txt"
+    cfg_path.write_text(config_text(cfg, week_str, int(k), why))
+    weekly_path = out_dir / "BTCUSD_A12_weekly.csv"
+    weekly_path.write_text(
+        "# week_start (UTC Monday),config file in MQL5/Files\n"
+        f"# updated {time.strftime('%Y-%m-%d %H:%M')} UTC by weekly optimizer\n"
+        f"{week_str},BTCUSD_A12_config.txt\n")
+    print(f"\n=== update mode: next week {week_str} ===")
+    print(f"chosen config index {int(k)} (score {score:.4f}, {why})")
+    print(f"wrote {cfg_path}")
+    print(f"wrote {weekly_path}")
+    print("Copy both files to MQL5/Files (MT5 EA), or copy the values into Pine inputs.")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="BTCUSD M5 SP2L + S/R A12 (Mon-Fri) standalone")
-    ap.add_argument("--data", required=True, help="M5 OHLCV file (.parquet or .csv), UTC time")
-    ap.add_argument("--out", default="", help="optional trades CSV output path")
+    ap = argparse.ArgumentParser(description="BTCUSD SP2L + S/R weekly optimizer")
+    ap.add_argument("--data", required=True, help="M5 OHLCV .parquet or .csv in UTC")
+    ap.add_argument("--mode", choices=["batch", "update"], default="batch")
+    ap.add_argument("--out-dir", default=str(HERE), help="folder for output files (default: script folder)")
+    ap.add_argument("--cache-dir", default="", help="pool cache folder (default: <out-dir>/cache)")
+    ap.add_argument("--rebuild", action="store_true", help="ignore saved pool cache and rebuild")
     args = ap.parse_args()
+
+    t0 = time.time()
     df = load_bars(args.data)
-    print(f"bars: {len(df)}  {df['time'].iloc[0]} .. {df['time'].iloc[-1]}")
-    tdf, margin_skips = run(df, CFG)
-    m = metrics(tdf, len(df), df["time"].iloc[0], df["time"].iloc[-1])
-    print("=== BTCUSD SP2L + S/R, A12 Mon-Fri, fixed config 110 (week 2026-01-05) ===")
-    print(f"start balance: {START_BALANCE:.2f} USD  risk {CFG['risk_pct']}%  daily stop {CFG['daily_stop_pct']}%  "
-          f"static total floor {CFG['total_loss_pct']}%  leverage 1:{LEVERAGE:g}  cost {COST:.2f} USD/round turn")
-    if m.get("trades", 0) == 0:
-        print("no trades")
-        return
-    for k in ("trades", "wins", "losses", "win_pct", "net_pct", "final_equity", "profit_factor",
-              "max_dd_pct", "worst_day_pct", "daily_fail_days", "total_fail", "pos_months", "neg_months",
-              "months", "avg_month_pct", "avg_win", "avg_loss"):
-        print(f"{k}: {m[k]}")
-    print(f"margin skips: {margin_skips}")
-    if args.out:
-        tdf.to_csv(args.out, index=False)
-        print(f"trades written to {args.out}")
+    print(f"bars: {len(df)}  {df.index.min()} .. {df.index.max()}", flush=True)
+    D.set_m5(df)
+    WF.init_calendar(df.index.max().value)
+    ST.context(SYM)  # builds indicators on the loaded data
+    out_dir = Path(args.out_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = Path(args.cache_dir).expanduser().resolve() if args.cache_dir else out_dir / "cache"
+    pool, fp = load_or_build_pool(cache_dir, rebuild=args.rebuild)
+    mask = a12_mask(pool)
+    print(f"filter A12 Mon-Fri: keeps {int(mask.sum())}/{len(mask)} pool trades", flush=True)
+    if not mask.any():
+        raise SystemExit("no A12 trades in the pool")
+    if args.mode == "batch":
+        run_batch(pool, mask, out_dir)
+    else:
+        run_update(pool, mask, out_dir)
+    print(f"done in {time.time() - t0:.0f}s")
 
 
 if __name__ == "__main__":
