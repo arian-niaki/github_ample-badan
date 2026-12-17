@@ -49,17 +49,25 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 # GitHub-friendly fallback: if the sp2l_engine folder is missing next to this
-# file (for example after copying only the script and sp2l_engine.b64 from the
-# repository), unpack the compressed engine once from sp2l_engine.b64.
-if not (HERE / "sp2l_engine" / "strategy.py").exists() and (HERE / "sp2l_engine.b64").exists():
-    import base64 as _b64
-    import json as _json
-    import lzma as _lzma
-    _raw = _lzma.decompress(_b64.b64decode((HERE / "sp2l_engine.b64").read_text()))
-    _files = _json.loads(_raw.decode())
-    (HERE / "sp2l_engine").mkdir(exist_ok=True)
-    for _name, _text in _files.items():
-        (HERE / "sp2l_engine" / _name).write_text(_text)
+# file, unpack the compressed engine once from sp2l_engine.b64 (or from its
+# parts sp2l_engine.b64.p1, p2, ... when the bundle was uploaded in chunks).
+if not (HERE / "sp2l_engine" / "strategy.py").exists():
+    _blob = ""
+    if (HERE / "sp2l_engine.b64").exists():
+        _blob = (HERE / "sp2l_engine.b64").read_text()
+    else:
+        _parts = sorted(HERE.glob("sp2l_engine.b64.*"))
+        if _parts:
+            _blob = "".join(p.read_text() for p in _parts)
+    if _blob:
+        import base64 as _b64
+        import json as _json
+        import lzma as _lzma
+        _raw = _lzma.decompress(_b64.b64decode(_blob))
+        _files = _json.loads(_raw.decode())
+        (HERE / "sp2l_engine").mkdir(exist_ok=True)
+        for _name, _text in _files.items():
+            (HERE / "sp2l_engine" / _name).write_text(_text)
 
 from sp2l_engine import data as D            # noqa: E402
 from sp2l_engine import space as S           # noqa: E402
