@@ -6,20 +6,29 @@ closed past weeks, picks the best config for the next week and trades it.
 It can also refit on the newest data and write fresh config files for the MT5
 EA / Pine defaults.
 
+Two profiles
+------------
+--profile original  : the ORIGINAL +138.3% weekly-refit version (old prop
+                      ledger label; same logic on the real no-payout ledger
+                      = +158.65% at 1000 USD).  Fixed 0.5% risk, no 12% fix,
+                      hysteresis margin 0.15, no idle fallback, no month lock.
+                      Default output folder: ./a12_original
+--profile sgb_fix   : recommended SGB defaults (default profile): 12% fix
+                      (risk 0.3% above initial / 0.2% below, 1% soft floor
+                      guard at 0.1%, 4-week idle fallback), refit hysteresis
+                      margin 0.05, 3% monthly profit lock, 5% daily stop.
+                      Default output folder: this script's folder.
+
 Two modes
 ---------
 Batch backtest (default):
     python btcusd_sp2l_a12.py --data btcusd_5m.parquet --mode batch
   Builds the 280-config candidate pool once (cached and resumable), runs the
-  weekly refit, prints the metrics under three accounting views:
-    A) profits stay in the account (no payout reset; real result +158.65%)
-    B) SGB rules, old 0.5% flat risk (12% total / 5% daily)
-    C) SGB rules with the 12% fix (recommended defaults)
+  weekly refit and prints the metrics under the SGB accounting views.
 
 Update mode (refit on latest data for next week):
     python btcusd_sp2l_a12.py --data btcusd_5m.parquet --mode update
-  Writes BTCUSD_A12_config.txt and BTCUSD_A12_weekly.csv in --out-dir
-  (default: this script's folder). The MT5 EA reads these files.
+  Writes the config .txt and weekly .csv. The MT5 EA reads these files.
 
 Candidate pool: 200 random configurations from the full input space, scored on
 the warm-up weeks only, plus 80 mutations around the best 8. Candidate configs
@@ -39,6 +48,7 @@ import json
 import sys
 import time
 import zlib
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import numpy as np
@@ -49,8 +59,8 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 # GitHub-friendly fallback: if the sp2l_engine folder is missing next to this
-# file, unpack the compressed engine once from sp2l_engine.b64 (or from its
-# parts sp2l_engine.b64.p1, p2, ... when the bundle was uploaded in chunks).
+# file (for example after copying only the script and sp2l_engine.b64 from the
+# repository), unpack the compressed engine once from sp2l_engine.b64.
 if not (HERE / "sp2l_engine" / "strategy.py").exists():
     _blob = ""
     if (HERE / "sp2l_engine.b64").exists():
@@ -80,14 +90,26 @@ SEED = 20261213
 N_COARSE = 200
 N_REFINE = 80
 SIZES = [1000.0, 5000.0, 10000.0, 25000.0]
-IDLE_WEEKS = 4
 ACTIVITY_WEEKS = 4
 
-# Recommended 12% fix defaults (SGB_REPORT.md section "12% fix")
-RISK_PCT = 0.5
-RISK_LOW_PCT = 0.2
-FLOOR_BUFFER_PCT = 1.0
-FLOOR_GUARD_RISK_PCT = 0.1
+PROFILES = {
+    "original": dict(
+        risk_pct=0.5, risk_low_pct=0.5, floor_buffer_pct=0.0, floor_guard_risk_pct=0.5,
+        margin=0.15, idle_weeks=0, month_lock_pct=0.0,
+        suffix="_original", out_sub="a12_original",
+        label="ORIGINAL +138.3% weekly-refit version (old prop ledger label; "
+              "real no-payout ledger = +158.65%; SGB fixed 0.5% = +87.67%)",
+    ),
+    "sgb_fix": dict(
+        risk_pct=0.3, risk_low_pct=0.2, floor_buffer_pct=1.0, floor_guard_risk_pct=0.1,
+        margin=0.05, idle_weeks=4, month_lock_pct=3.0,
+        suffix="", out_sub="",
+        label="RECOMMENDED SGB defaults (12% fix to 0.3%/0.2% + guard, refit "
+              "margin 0.05, 3% monthly profit lock, 4-week idle fallback)",
+    ),
+}
+PROFILE = PROFILES["sgb_fix"]
+PROFILE_NAME = "sgb_fix"
 
 
 # ------------------------------------------------------------------ data
@@ -209,9 +231,7 @@ def load_or_build_pool(cache_dir: Path, rebuild: bool = False):
         rows = simulate_rows(cfgs, done, rows, cache_dir)
         done = N_COARSE
         pmeta.write_text(json.dumps(dict(fingerprint=fp, done=done)))
-    # top-8 mutations: same rng state as a cold build (200 samples consumed)
     cfgs = add_refine(cfgs, rows, rng)
-    # resume the refine phase if partial has rows for configs >= N_COARSE
     done_all = N_COARSE
     if partial.exists() and not rebuild:
         z = np.load(partial)
@@ -251,21 +271,20 @@ def a12_mask(pool) -> np.ndarray:
 
 
 def view_mask(pool, mask: np.ndarray):
-    pv = WF.Pool(pool.cfgs, pool.cfg[mask], pool.wk[mask], pool.r0[mask], pool.r[mask],
-                 pool.t_in[mask], pool.t_out[mask], pool.px[mask], pool.mult[mask],
-                 pool.side[mask], pool.sbar[mask])
-    # _fragments is only needed for old replay; keep it for safety
-    return pv
+    return WF.Pool(pool.cfgs, pool.cfg[mask], pool.wk[mask], pool.r0[mask], pool.r[mask],
+                   pool.t_in[mask], pool.t_out[mask], pool.px[mask], pool.mult[mask],
+                   pool.side[mask], pool.sbar[mask])
 
 
-def assign_weekly(pv, idle_weeks: int = 0, activity_weeks: int = 4):
+def assign_weekly(pv, idle_weeks: int = 0, activity_weeks: int = 4,
+                  margin: float | None = None):
     assign: list[int] = []
     reasons: list[str] = []
     inc = None
     last_trade_w = -999
     for w in range(len(WF.WEEKS)):
         if w < WF.FIRST_TRADE_IDX:
-            k, sc, why = WF.choose(pv, w, None)
+            k, sc, why = WF.choose(pv, w, None, margin=margin)
             assign.append(k)
             reasons.append("warm-up")
             inc = k
@@ -278,7 +297,7 @@ def assign_weekly(pv, idle_weeks: int = 0, activity_weeks: int = 4):
             k = int(np.argmax(score))
             why = "idle fallback (most active qualified config)"
         else:
-            k, sc, why = WF.choose(pv, w, inc if inc is not None else None)
+            k, sc, why = WF.choose(pv, w, inc if inc is not None else None, margin=margin)
         assign.append(k)
         reasons.append(why)
         inc = k
@@ -297,13 +316,14 @@ def rows_for(pool, mask, assign):
                 side=pool.side[idx], week=pool.wk[idx], idx=idx)
 
 
-def next_week_choice(pv, assign, w_next: int):
+def next_week_choice(pv, assign, w_next: int, idle_weeks: int,
+                     margin: float | None = None):
     inc = assign[-1]
     last_trade_w = -999
     for w, k in enumerate(assign):
         if w < len(WF.WEEKS) and pv.C[k, w] > 0:
             last_trade_w = w
-    if w_next - last_trade_w >= IDLE_WEEKS:
+    if idle_weeks and w_next - last_trade_w >= idle_weeks:
         ok = WF.gate(pv, w_next)
         Cw = pv.C[:, max(0, w_next - ACTIVITY_WEEKS):w_next].sum(axis=1)
         Rw = pv.R[:, max(0, w_next - ACTIVITY_WEEKS):w_next].sum(axis=1)
@@ -311,7 +331,7 @@ def next_week_choice(pv, assign, w_next: int):
         k = int(np.argmax(score))
         if score[k] > -1e8:
             return k, 0.0, "idle fallback (most active qualified config)"
-    return WF.choose(pv, w_next, inc)
+    return WF.choose(pv, w_next, inc, margin=margin)
 
 
 # --------------------------------------------------------------- reports
@@ -327,49 +347,70 @@ def _print_metrics(title, led, extra=""):
 
 def run_batch(pool, mask, out_dir: Path):
     pv = view_mask(pool, mask)
-    assign_std, why_std = assign_weekly(pv, idle_weeks=0)
-    assign_fix, why_fix = assign_weekly(pv, idle_weeks=IDLE_WEEKS)
+    # reference stream: original rules (margin 0.15, no idle fallback)
+    assign_std, _ = assign_weekly(pv, idle_weeks=0, margin=0.15)
     rows_std = rows_for(pool, mask, assign_std)
-    rows_fix = rows_for(pool, mask, assign_fix)
-    print(f"\n=== BTCUSD weekly walk-forward refit, A12 Mon-Fri, {len(WF.WEEKS) - WF.FIRST_TRADE_IDX} traded weeks ===")
-    print("A) Profits stay in the account (no payout reset; real result +158.65% at 1000 USD)")
+    print(f"\n=== BTCUSD weekly walk-forward refit, A12 Mon-Fri, profile {PROFILE_NAME} ===")
+    print(PROFILE["label"])
+    print("\nA) ORIGINAL reference: profits stay in the account (no payout reset, fixed 0.5% risk)")
     for acct in SIZES:
         led = SGB.sgb_ledger(SYM, rows_std, SGB.SgbRules(account=acct, payout=False,
                                                           risk_pct=0.5))
         _print_metrics(f"account {acct:,.0f} USD", led)
-    print("\nB) SGB rules, old 0.5% flat risk (payout every 14 days, 12% total / 5% daily)")
+    print("\nB) ORIGINAL reference: SGB rules, fixed 0.5% risk (payout every 14 days, 12% total / 5% daily)")
     for acct in SIZES:
         led = SGB.sgb_ledger(SYM, rows_std, SGB.SgbRules(account=acct, risk_pct=0.5))
         _print_metrics(f"account {acct:,.0f} USD", led)
-    print("\nC) SGB rules + recommended 12% fix (0.5% above initial, 0.2% below, "
-          "1% floor guard, 0.1% survival risk, 4-week idle fallback)")
-    for acct in SIZES:
-        rules = SGB.SgbRules(account=acct, risk_pct=RISK_PCT,
-                             risk_below_initial_pct=RISK_LOW_PCT,
-                             floor_buffer_pct=FLOOR_BUFFER_PCT,
-                             floor_guard_risk_pct=FLOOR_GUARD_RISK_PCT)
-        led = SGB.sgb_ledger(SYM, rows_fix, rules)
-        _print_metrics(f"account {acct:,.0f} USD", led)
-    # weekly log
-    log = []
-    for w in range(len(WF.WEEKS)):
-        log.append(dict(week=w, week_start=str(WF.WEEKS[w].date()), label=WF.LABELS[w],
-                        cfg_std=int(assign_std[w]), cfg_fixed=int(assign_fix[w]),
-                        reason_fixed=why_fix[w]))
+    if PROFILE_NAME == "original":
+        log = [dict(week=w, week_start=str(WF.WEEKS[w].date()), label=WF.LABELS[w],
+                    cfg_std=int(assign_std[w])) for w in range(len(WF.WEEKS))]
+    else:
+        assign_fix, why_fix = assign_weekly(pv, idle_weeks=PROFILE["idle_weeks"],
+                                            margin=PROFILE["margin"])
+        rows_fix = rows_for(pool, mask, assign_fix)
+        print("\nC) RECOMMENDED defaults: 12% fix (risk 0.3% above initial / 0.2% below, "
+              "1% floor guard -> 0.1% survival), refit margin 0.05, idle fallback, "
+              "3% monthly profit lock, 5% daily stop")
+        for acct in SIZES:
+            rules = SGB.SgbRules(account=acct, risk_pct=PROFILE["risk_pct"],
+                                 risk_below_initial_pct=PROFILE["risk_low_pct"],
+                                 floor_buffer_pct=PROFILE["floor_buffer_pct"],
+                                 floor_guard_risk_pct=PROFILE["floor_guard_risk_pct"],
+                                 month_lock_pct=PROFILE["month_lock_pct"])
+            led = SGB.sgb_ledger(SYM, rows_fix, rules)
+            _print_metrics(f"account {acct:,.0f} USD", led)
+        log = []
+        for w in range(len(WF.WEEKS)):
+            log.append(dict(week=w, week_start=str(WF.WEEKS[w].date()), label=WF.LABELS[w],
+                            cfg_std=int(assign_std[w]), cfg_fixed=int(assign_fix[w]),
+                            reason_fixed=why_fix[w]))
     out_dir.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(log).to_csv(out_dir / "weekly_refit_log.csv", index=False)
     print(f"\nweekly refit log: {out_dir / 'weekly_refit_log.csv'}")
 
 
 def config_text(cfg, week_str: str, idx: int, why: str) -> str:
-    L = [
-        f"# BTCUSD - SP2L + S/R, arm \"A12 Mon-Fri only\"",
-        f"# Weekly walk-forward refit for week starting {week_str} (UTC Monday)",
-        f"# config index {idx} of {N_COARSE + N_REFINE}, reason: {why}",
-        "# Generated by btcusd_sp2l_a12.py --mode update",
-        "# Recommended SGB 12% fix defaults are included at the bottom.",
-        "",
-    ]
+    if PROFILE_NAME == "original":
+        head = [
+            '# BTCUSD - SP2L + S/R, arm "A12 Mon-Fri only"',
+            "# ORIGINAL +138.3% weekly-refit version (old prop ledger label; real",
+            "# no-payout ledger for the same logic = +158.65%, SGB fixed 0.5% = +87.67%).",
+            "# Fixed 0.5% risk. This file does NOT use the 12% fix risk scaling.",
+            f"# Weekly walk-forward refit for week starting {week_str} (UTC Monday)",
+            f"# config index {idx} of {N_COARSE + N_REFINE}, reason: {why}",
+            "# Generated by btcusd_sp2l_a12.py --mode update --profile original",
+        ]
+    else:
+        head = [
+            '# BTCUSD - SP2L + S/R, arm "A12 Mon-Fri only"',
+            "# RECOMMENDED SGB defaults: 12% fix (risk 0.3% above initial, 0.2% below,",
+            "# 1% floor guard -> 0.1% survival), refit margin 0.05, 4-week idle fallback,",
+            "# 3% monthly profit lock, 5% daily stop, static 12% total.",
+            f"# Weekly walk-forward refit for week starting {week_str} (UTC Monday)",
+            f"# config index {idx} of {N_COARSE + N_REFINE}, reason: {why}",
+            "# Generated by btcusd_sp2l_a12.py --mode update --profile sgb_fix",
+        ]
+    L = head + [""]
     keys = ["pgap_atr", "spike_mult", "sl_mode", "use_lowerlow_sl", "swing_depth",
             "atr_period", "atr_mult", "max_sl_atr", "tp_r", "partial_1r", "be_1r",
             "entry_immediately", "pending_bars", "limit_offset_atr", "use_second_entry",
@@ -377,7 +418,6 @@ def config_text(cfg, week_str: str, idx: int, why: str) -> str:
             "use_trend", "max_opposite", "use_ema", "ema_len", "use_adx", "adx_len",
             "min_adx", "use_adx_rising", "sr_on", "sr_mode", "sr_tf", "sr_before",
             "sr_after", "sr_min_strength", "sr_buffer_atr", "sr_cluster"]
-    from dataclasses import asdict
     d = asdict(cfg)
     for k in keys:
         if k in d:
@@ -386,12 +426,15 @@ def config_text(cfg, week_str: str, idx: int, why: str) -> str:
         f"sess_start={cfg.sess_start}",
         f"sess_end={cfg.sess_end}",
         "weekday_filter=mon_fri",
-        f"risk_pct={RISK_PCT}",
-        f"risk_low_pct={RISK_LOW_PCT}",
-        f"floor_buffer_pct={FLOOR_BUFFER_PCT}",
-        f"floor_guard_risk_pct={FLOOR_GUARD_RISK_PCT}",
+        f"risk_pct={PROFILE['risk_pct']}",
+        f"risk_low_pct={PROFILE['risk_low_pct']}",
+        f"floor_buffer_pct={PROFILE['floor_buffer_pct']}",
+        f"floor_guard_risk_pct={PROFILE['floor_guard_risk_pct']}",
         "daily_stop_pct=5.0",
         "total_loss_pct=12.0",
+        f"month_lock_pct={PROFILE['month_lock_pct']}",
+        "min_hold_bars=0",
+        "min_partial_bars=0",
         "",
     ]
     return "\n".join(L)
@@ -399,21 +442,35 @@ def config_text(cfg, week_str: str, idx: int, why: str) -> str:
 
 def run_update(pool, mask, out_dir: Path):
     pv = view_mask(pool, mask)
-    assign, _ = assign_weekly(pv, idle_weeks=IDLE_WEEKS)
+    assign, _ = assign_weekly(pv, idle_weeks=PROFILE["idle_weeks"],
+                              margin=PROFILE["margin"])
     w_next = len(WF.WEEKS)
-    k, score, why = next_week_choice(pv, assign, w_next)
+    k, score, why = next_week_choice(pv, assign, w_next, PROFILE["idle_weeks"],
+                                     margin=PROFILE["margin"])
     next_monday = WF.LAST_WEEK + pd.Timedelta(weeks=1)
     week_str = str(next_monday.date())
     cfg = pool.cfgs[int(k)]
     out_dir.mkdir(parents=True, exist_ok=True)
-    cfg_path = out_dir / "BTCUSD_A12_config.txt"
+    cfg_name = f"BTCUSD_A12{PROFILE['suffix']}_config.txt"
+    weekly_name = f"BTCUSD_A12{PROFILE['suffix']}_weekly.csv"
+    cfg_path = out_dir / cfg_name
+    weekly_path = out_dir / weekly_name
     cfg_path.write_text(config_text(cfg, week_str, int(k), why))
-    weekly_path = out_dir / "BTCUSD_A12_weekly.csv"
+    rows = []
+    if weekly_path.exists():
+        for ln in weekly_path.read_text().splitlines():
+            ln = ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            rows.append(ln)
+    rows = [r for r in rows if not r.startswith(week_str)]
+    rows.append(f"{week_str},{cfg_name}")
+    rows.sort()
     weekly_path.write_text(
         "# week_start (UTC Monday),config file in MQL5/Files\n"
-        f"# updated {time.strftime('%Y-%m-%d %H:%M')} UTC by weekly optimizer\n"
-        f"{week_str},BTCUSD_A12_config.txt\n")
-    print(f"\n=== update mode: next week {week_str} ===")
+        f"# updated {time.strftime('%Y-%m-%d %H:%M')} UTC by weekly optimizer "
+        f"(profile {PROFILE_NAME})\n" + "\n".join(rows) + "\n")
+    print(f"\n=== update mode: profile {PROFILE_NAME}, next week {week_str} ===")
     print(f"chosen config index {int(k)} (score {score:.4f}, {why})")
     print(f"wrote {cfg_path}")
     print(f"wrote {weekly_path}")
@@ -421,13 +478,20 @@ def run_update(pool, mask, out_dir: Path):
 
 
 def main():
+    global PROFILE, PROFILE_NAME
     ap = argparse.ArgumentParser(description="BTCUSD SP2L + S/R weekly optimizer")
     ap.add_argument("--data", required=True, help="M5 OHLCV .parquet or .csv in UTC")
     ap.add_argument("--mode", choices=["batch", "update"], default="batch")
-    ap.add_argument("--out-dir", default=str(HERE), help="folder for output files (default: script folder)")
+    ap.add_argument("--profile", choices=["sgb_fix", "original"], default="sgb_fix",
+                    help="sgb_fix = recommended SGB defaults; original = the "
+                         "+138.3%% weekly-refit version with fixed 0.5%% risk")
+    ap.add_argument("--out-dir", default="", help="folder for output files "
+                    "(default: script folder for sgb_fix, ./a12_original for original)")
     ap.add_argument("--cache-dir", default="", help="pool cache folder (default: <out-dir>/cache)")
     ap.add_argument("--rebuild", action="store_true", help="ignore saved pool cache and rebuild")
     args = ap.parse_args()
+    PROFILE_NAME = args.profile
+    PROFILE = PROFILES[PROFILE_NAME]
 
     t0 = time.time()
     df = load_bars(args.data)
@@ -435,7 +499,12 @@ def main():
     D.set_m5(df)
     WF.init_calendar(df.index.max().value)
     ST.context(SYM)  # builds indicators on the loaded data
-    out_dir = Path(args.out_dir).expanduser().resolve()
+    if args.out_dir:
+        out_dir = Path(args.out_dir).expanduser().resolve()
+    elif PROFILE["out_sub"]:
+        out_dir = (HERE / PROFILE["out_sub"]).resolve()
+    else:
+        out_dir = HERE
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = Path(args.cache_dir).expanduser().resolve() if args.cache_dir else out_dir / "cache"
     pool, fp = load_or_build_pool(cache_dir, rebuild=args.rebuild)
